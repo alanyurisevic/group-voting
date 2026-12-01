@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: group-vote
+    runtime: node
+    plan: free
+    buildCommand: npm ci
+    startCommand: npm start
+    envVars:
+      - key: TRUST_PROXY
+        value: "1"
+      - key: HOST_CODES
+        sync: false   # Render asks you for this value when you create the service
