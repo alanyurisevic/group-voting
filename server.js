@@ -11,10 +11,16 @@ const { WebSocketServer } = require('ws');
 // ---------- config ----------
 const PORT = Number(process.env.PORT) || 3000;
 const TRUST_PROXY = process.env.TRUST_PROXY === '1'; // set when behind Render/Fly/nginx
+// Render puts Cloudflare in front of every service, and Cloudflare always overwrites this header.
+// Anywhere else a visitor could send it themselves, so it is only read on Render.
+const ON_RENDER = process.env.RENDER === 'true';
 const SESSION_IDLE_MS = Number(process.env.SESSION_IDLE_HOURS || 4) * 3600e3;
 const MAX_SESSIONS = Number(process.env.MAX_SESSIONS) || 100;
 const MAX_SESSIONS_PER_IP = Number(process.env.MAX_SESSIONS_PER_IP) || 3;
 const MAX_PLAYERS = Number(process.env.MAX_PLAYERS) || 200;
+const MAX_SOCKETS = Number(process.env.MAX_SOCKETS) || 1000;
+const MAX_SOCKETS_PER_IP = Number(process.env.MAX_SOCKETS_PER_IP) || 250; // a whole room can share one Wi-Fi address
+const HELLO_MS = Number(process.env.HELLO_MS) || 10e3; // a socket that hasn't joined a session by then is closed
 const MAX_POLLS = 50;
 const MAX_OPTIONS = 8;
 
@@ -49,8 +55,11 @@ function cleanText(v, max) {
 }
 function clientIp(req) {
   if (TRUST_PROXY) {
+    const cf = ON_RENDER && req.headers['cf-connecting-ip'];
+    if (cf) return String(cf).trim();
+    // Proxies add to the end of this list; anything before the last entry can be made up by the visitor.
     const xf = req.headers['x-forwarded-for'];
-    if (xf) return String(xf).split(',')[0].trim();
+    if (xf) return String(xf).split(',').pop().trim();
   }
   return req.socket.remoteAddress || 'unknown';
 }
@@ -59,13 +68,16 @@ function clientIp(req) {
 function limiter(limit, windowMs) {
   const hits = new Map();
   setInterval(() => { const now = Date.now(); for (const [k, v] of hits) if (v.reset < now) hits.delete(k); }, 60e3).unref();
-  return key => {
+  const hit = key => {
     const now = Date.now();
     let e = hits.get(key);
     if (!e || e.reset < now) { e = { n: 0, reset: now + windowMs }; hits.set(key, e); }
     e.n++;
     return e.n <= limit;
   };
+  // True once the limit is used up, without counting another hit.
+  hit.full = key => { const e = hits.get(key); return !!e && e.reset >= Date.now() && e.n >= limit; };
+  return hit;
 }
 const createLimit = limiter(5, 60 * 60e3);      // 5 new sessions per IP per hour
 const badCodeLimit = limiter(10, 15 * 60e3);     // 10 wrong host codes per IP per 15 min
@@ -157,7 +169,8 @@ function readBody(req, cb) {
 }
 
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url, 'http://x');
+  let url;
+  try { url = new URL(req.url, 'http://x'); } catch { return json(res, 400, { error: 'Bad request.' }); }
   const ip = clientIp(req);
 
   if (req.method === 'GET' && url.pathname === '/api/config') {
@@ -168,10 +181,12 @@ const server = http.createServer((req, res) => {
     return readBody(req, body => {
       if (!body) return json(res, 400, { error: 'Bad request.' });
       if (HOST_CODES !== null) {
+        // Checked before the code itself, so a blocked visitor can't tell when they guess right.
+        if (badCodeLimit.full(ip)) return json(res, 429, { error: 'Too many wrong host codes. Try again in 15 minutes.' });
         const given = cleanText(body.hostCode, 100);
         const ok = HOST_CODES.some(c => safeEqual(c, given));
         if (!ok) {
-          if (!badCodeLimit(ip)) return json(res, 429, { error: 'Too many wrong host codes. Try again in 15 minutes.' });
+          badCodeLimit(ip);
           return json(res, 403, { error: 'That host code is not right.' });
         }
       }
@@ -198,21 +213,38 @@ const server = http.createServer((req, res) => {
 });
 
 // ---------- WebSocket ----------
-const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 8 * 1024 });
+const socketsByIp = new Map(); // ip -> open sockets
+const wss = new WebSocketServer({
+  server, path: '/ws', maxPayload: 8 * 1024,
+  verifyClient: ({ req }, done) => {
+    if (wss.clients.size >= MAX_SOCKETS) return done(false, 503);
+    if ((socketsByIp.get(clientIp(req)) || 0) >= MAX_SOCKETS_PER_IP) return done(false, 429);
+    done(true);
+  },
+});
 
 wss.on('connection', (ws, req) => {
+  // Bad frames and oversized messages arrive here; ws closes the socket itself. Without a listener Node would exit.
+  ws.on('error', () => {});
   ws.ip = clientIp(req);
+  socketsByIp.set(ws.ip, (socketsByIp.get(ws.ip) || 0) + 1);
+  const hello = setTimeout(() => { if (!ws.session) ws.terminate(); }, HELLO_MS);
   ws.alive = true;
   ws.on('pong', () => { ws.alive = true; });
-  const msgLimit = limiter(20, 1000);
+  let second = 0, count = 0; // at most 20 messages a second
 
   ws.on('message', raw => {
-    if (!msgLimit('m')) return;
+    const now = Math.floor(Date.now() / 1000);
+    if (now !== second) { second = now; count = 0; }
+    if (++count > 20) return;
     let m; try { m = JSON.parse(raw); } catch { return; }
     if (!m || typeof m.type !== 'string') return;
     try { handle(ws, m); } catch (e) { console.error(e); send(ws, { type: 'error', error: 'Something went wrong.' }); }
   });
   ws.on('close', () => {
+    clearTimeout(hello);
+    const left = socketsByIp.get(ws.ip) - 1;
+    if (left > 0) socketsByIp.set(ws.ip, left); else socketsByIp.delete(ws.ip);
     if (ws.session) { ws.session.sockets.delete(ws); if (sessions.has(ws.session.code)) broadcast(ws.session); }
   });
 });
